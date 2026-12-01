@@ -1,5 +1,6 @@
 import os
 import warnings
+from pathlib import Path
 import joblib
 import numpy as np
 import pandas as pd
@@ -9,12 +10,41 @@ warnings.filterwarnings("ignore")
 
 st.set_page_config(page_title="NABDA-AI — 7 Functions", layout="wide")
 
-BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-MODELS_ROOT = os.path.join(BASE_DIR, "models")
-if not os.path.exists(MODELS_ROOT):
-    MODELS_ROOT = r"E:\NABDA-AI\models"
+BASE_DIR = Path(__file__).resolve().parent
+MODELS_ROOT = BASE_DIR / "models"
+if not MODELS_ROOT.exists() and Path(r"E:\NABDA-AI\models").exists():
+    MODELS_ROOT = Path(r"E:\NABDA-AI\models")
 
-SUMMARY_CSV = os.path.join(MODELS_ROOT, "00_training_results_summary.csv")
+
+@st.cache_data(show_spinner=False)
+def _index_repo_files(root_dir: str):
+    """Index filenames -> list of paths across the repo root and subdirectories."""
+    index = {}
+    root = Path(root_dir)
+    for p in root.rglob("*"):
+        if p.is_file():
+            index.setdefault(p.name, []).append(p)
+    return index
+
+
+def resolve_artifact_path(relative_parts, filename: str):
+    """Resolve nested path first, then fallback to root or any matching file in repo."""
+    nested = MODELS_ROOT.joinpath(*relative_parts, filename)
+    if nested.exists():
+        return nested
+
+    root_file = BASE_DIR / filename
+    if root_file.exists():
+        return root_file
+
+    repo_index = _index_repo_files(str(BASE_DIR))
+    matches = repo_index.get(filename, [])
+    if matches:
+        return matches[0]
+    return None
+
+
+SUMMARY_PATH = resolve_artifact_path([], "00_training_results_summary.csv")
 
 BATTERY_TYPES = [
     "OPzS",
@@ -110,15 +140,27 @@ def clamp_val(target_col, val):
     return round(v, 4)
 
 
+@st.cache_resource(show_spinner=False)
+def load_model_bundle(path_str: str):
+    return joblib.load(path_str)
+
+
 def run_inference(btype, reading):
     rows = []
     for fn_dir in FUNCTIONS:
-        mpath = os.path.join(MODELS_ROOT, btype, fn_dir, f"{btype}_{fn_dir}_model.joblib")
-        if not os.path.exists(mpath):
-            rows.append({"Function": fn_dir, "Target": "-", "Prediction": "Missing", "Model": "-", "Holdout_W2_%": "-"})
+        filename = f"{btype}_{fn_dir}_model.joblib"
+        mpath = resolve_artifact_path([btype, fn_dir], filename)
+        if mpath is None or not os.path.exists(mpath):
+            rows.append({
+                "Function": fn_dir,
+                "Target": "-",
+                "Prediction": "Missing",
+                "Model": "-",
+                "Holdout_W2_%": "-",
+            })
             continue
 
-        bundle = joblib.load(mpath)
+        bundle = load_model_bundle(str(mpath))
         X = build_features(reading, bundle.get("feature_cols", []))
         if bundle.get("scaler") is not None:
             X = bundle["scaler"].transform(X)
@@ -179,7 +221,7 @@ with col_right:
         st.subheader(f"Predictions — {btype}")
         st.dataframe(pred_df, use_container_width=True, hide_index=True)
 
-    if os.path.exists(SUMMARY_CSV):
+    if SUMMARY_PATH is not None and SUMMARY_PATH.exists():
         st.subheader("Training Summary (49 Models)")
-        sum_df = pd.read_csv(SUMMARY_CSV, encoding="utf-8-sig")
+        sum_df = pd.read_csv(SUMMARY_PATH, encoding="utf-8-sig")
         st.dataframe(sum_df, use_container_width=True, hide_index=True)
